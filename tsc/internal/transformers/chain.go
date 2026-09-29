@@ -33,6 +33,12 @@ type TransformOptions struct {
 	ContentMapperExtensionRewrites    []tspath.ExtensionRewrite
 	ContentMapperExtensionForFileName func(tspath.RootedFilePath) string
 	CaseSensitivity                   tspath.CaseSensitivity
+	SourceFiles                       func() []*ast.SourceFile
+
+	// ReflectionMode is used by the runtyped reflection transformer.
+	// Values: "default" (all types), "never" (no reflection), "explicit" (@reflection only).
+	// Empty means "default".
+	ReflectionMode string
 }
 
 type TransformerFactory = func(opt *TransformOptions) *Transformer

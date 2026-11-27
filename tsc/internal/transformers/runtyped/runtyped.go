@@ -378,21 +378,25 @@ func (tx *reflectionTransformer) processDeclarations() {
 	// Process additional imports
 	if len(tx.tc.addImports) > 0 {
 		handled := make(map[string]bool)
-		importMap := make(map[*ast.Node][]string)
+		importMap := make(map[*ast.Node][]*addImportEntry)
 
 		for _, imp := range tx.tc.addImports {
 			if handled[imp.identifier] {
 				continue
 			}
 			handled[imp.identifier] = true
-			importMap[imp.importDecl] = append(importMap[imp.importDecl], imp.identifier)
+			importMap[imp.importDecl] = append(importMap[imp.importDecl], imp)
 		}
 
-		for importDecl, identifiers := range importMap {
-			// Create: import { __ΩX, __ΩY } from 'same-module'
+		for importDecl, entries := range importMap {
+			// Create: import { __ΩX, __ΩY as __ΩZ } from 'same-module'
 			var omegaSpecifiers []*ast.Node
-			for _, id := range identifiers {
-				omegaSpecifiers = append(omegaSpecifiers, tx.Factory().NewImportSpecifier(false, nil, tx.Factory().NewIdentifier(id)))
+			for _, imp := range entries {
+				var propertyName *ast.Node
+				if imp.importName != "" {
+					propertyName = tx.Factory().NewIdentifier(imp.importName)
+				}
+				omegaSpecifiers = append(omegaSpecifiers, tx.Factory().NewImportSpecifier(false, propertyName, tx.Factory().NewIdentifier(imp.identifier)))
 			}
 			newNamedImports := tx.Factory().NewNamedImports(tx.Factory().NewNodeList(omegaSpecifiers))
 			newImportClause := tx.Factory().NewImportClause(ast.KindUnknown, nil, newNamedImports)

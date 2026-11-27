@@ -15,6 +15,11 @@ type resolveDeclarationResult struct {
 	importDeclaration *ast.Node // ImportDeclaration or nil
 	typeOnly          bool
 	isGlobal          bool // true if resolved from global lib files
+	// importedOmegaName is the __Ω binding the module of importDeclaration
+	// exports for the type: __ΩUser for `import { User as Other }`, and for a
+	// default import the __Ω of the default-exported declaration's own name.
+	// It is empty when that module is not known to export one.
+	importedOmegaName string
 }
 
 // typeCompiler holds the state needed during type compilation for one source file.
@@ -77,7 +82,8 @@ type embedDeclEntry struct {
 }
 
 type addImportEntry struct {
-	identifier string
+	identifier string // the local __Ω binding the serialized type references
+	importName string // the __Ω binding the module exports, if not identifier
 	importDecl *ast.Node
 }
 
@@ -1363,39 +1369,37 @@ func (tc *typeCompiler) extractTypeReferenceFromEntityName(typeName *ast.Node, t
 					tc.resolveTypeOnlyImport(typeName, program)
 					return
 				}
-				// For .d.ts files, check if __Ω{name} is explicitly exported
-				if declSourceFile != nil && isDtsFile(declSourceFile.FileName().AsString()) {
-					// Look for __Ω{name} in the .d.ts file's locals
-					// runtimeTypeName is already __Ω{name}, so use it directly
-					omegaName := getIdentifierName(runtimeTypeName)
-					omegaDecl := tc.findDeclarationInFile(declSourceFile, omegaName)
-					_ = omegaName
-					if omegaDecl == nil {
-						// No __Ω exported — can't be sure the module is built with runtime types
-						tc.resolveTypeOnlyImport(typeName, program)
-						return
-					}
-					// __Ω exists in the .d.ts — emit import for it
-					if resolved.importDeclaration != nil {
-						tc.addImports = append(tc.addImports, &addImportEntry{
-							identifier: getIdentifierName(runtimeTypeName),
-							importDecl: resolved.importDeclaration,
-						})
-					}
-				} else {
-					// For .ts files, add import and use it — unless that file is
-					// not reflected and so never defines __Ω{name}.
-					if !tc.isWithReflection(declSourceFile, declaration) {
-						tc.resolveTypeOnlyImport(typeName, program)
-						return
-					}
-					if resolved.importDeclaration != nil {
-						tc.addImports = append(tc.addImports, &addImportEntry{
-							identifier: getIdentifierName(runtimeTypeName),
-							importDecl: resolved.importDeclaration,
-						})
-					}
+				// The module must export the __Ω binding this import refers to:
+				// __ΩUser for `import { User as Other }`, so the reference to
+				// the local __ΩOther is imported as `__ΩUser as __ΩOther`.
+				if resolved.importDeclaration == nil || resolved.importedOmegaName == "" {
+					tc.resolveTypeOnlyImport(typeName, program)
+					return
 				}
+				if declSourceFile != nil && isDtsFile(declSourceFile.FileName().AsString()) {
+					// For .d.ts files, check that the declaration's __Ω is
+					// explicitly declared; otherwise we can't be sure the module
+					// is built with runtime types.
+					declName := name
+					if n := declaration.Name(); n != nil && n.Kind == ast.KindIdentifier {
+						declName = getIdentifierName(n)
+					}
+					if tc.findDeclarationInFile(declSourceFile, "__Ω"+declName) == nil {
+						tc.resolveTypeOnlyImport(typeName, program)
+						return
+					}
+				} else if !tc.isWithReflection(declSourceFile, declaration) {
+					// For .ts files, the file must be reflected, or it never
+					// defines __Ω{name}.
+					tc.resolveTypeOnlyImport(typeName, program)
+					return
+				}
+				localName := getIdentifierName(runtimeTypeName)
+				entry := &addImportEntry{identifier: localName, importDecl: resolved.importDeclaration}
+				if resolved.importedOmegaName != localName {
+					entry.importName = resolved.importedOmegaName
+				}
+				tc.addImports = append(tc.addImports, entry)
 			} else {
 				// Same-file reference
 				if hasModifierKind(declaration, ast.KindDeclareKeyword) || !tc.isWithReflection(tc.sourceFile, declaration) {
@@ -1687,6 +1691,10 @@ func (tc *typeCompiler) resolveDeclaration(typeName *ast.Node) *resolveDeclarati
 	var importDeclaration *ast.Node
 	var typeOnly bool
 
+	// An aliased or default import is looked up in the target module by the
+	// name it is exported under, not by its local name.
+	exportedName := importedName(declaration, name)
+
 	if declaration.Kind == ast.KindImportSpecifier {
 		is := declaration.AsImportSpecifier()
 		if is.IsTypeOnly {
@@ -1708,11 +1716,12 @@ func (tc *typeCompiler) resolveDeclaration(typeName *ast.Node) *resolveDeclarati
 			}
 		}
 		// Try to resolve the import to the actual declaration in another file
-		resolvedDecl := tc.resolveImportSpecifier(name, importDeclaration)
+		resolvedDecl := tc.resolveImportSpecifier(exportedName, importDeclaration)
 		return &resolveDeclarationResult{
 			declaration:       resolvedDecl,
 			importDeclaration: importDeclaration,
 			typeOnly:          typeOnly,
+			importedOmegaName: tc.importedOmegaName(exportedName, importDeclaration, resolvedDecl),
 		}
 	}
 
@@ -1930,6 +1939,42 @@ func (tc *typeCompiler) createProgramVarFromNode(node *ast.Node, name string) []
 
 // ─── Cross-file resolution ───
 
+// importedOmegaName returns the __Ω binding that the module imported by
+// importDecl exports for the type it exports as exportedName, which resolved
+// to resolvedDecl. A named export X comes with __ΩX, including re-exports
+// (see visitExportDeclaration). A default export comes with the __Ω of the
+// declaration's own name, which only exists when that declaration is in the
+// imported module and is itself exported (`export default interface X`, or
+// `export interface X` with `export default X`); otherwise it returns "".
+func (tc *typeCompiler) importedOmegaName(exportedName string, importDecl *ast.Node, resolvedDecl *ast.Node) string {
+	if exportedName != ast.InternalSymbolNameDefault {
+		return "__Ω" + exportedName
+	}
+	if resolvedDecl == nil || resolvedDecl.Name() == nil || resolvedDecl.Name().Kind != ast.KindIdentifier ||
+		!hasModifier(resolvedDecl, ast.ModifierFlagsExport) {
+		return ""
+	}
+	if moduleFile := tc.moduleFileOf(importDecl); moduleFile == nil || ast.GetSourceFileOfNode(resolvedDecl) != moduleFile {
+		return ""
+	}
+	return "__Ω" + getIdentifierName(resolvedDecl.Name())
+}
+
+// moduleFileOf returns the source file the module specifier of an import or
+// export declaration resolves to, or nil.
+func (tc *typeCompiler) moduleFileOf(importOrExport *ast.Node) *ast.SourceFile {
+	var sourceFile *ast.SourceFile
+	if tc.emitResolver != nil {
+		sourceFile = tc.emitResolver.GetExternalModuleFileFromDeclaration(importOrExport)
+	}
+	if sourceFile == nil {
+		// For .d.ts files, try to find the source file in the program's source files
+		// GetExternalModuleFileFromDeclaration may not return .d.ts files
+		sourceFile = tc.findSourceFileByModuleName(importOrExport)
+	}
+	return sourceFile
+}
+
 // resolveImportSpecifier resolves an imported name to its actual declaration
 // in the source file that the import/export module specifier points to.
 // This is the Go equivalent of compiler.ts's resolveImportSpecifier.
@@ -1953,26 +1998,18 @@ func (tc *typeCompiler) resolveImportSpecifier(declarationName string, importOrE
 		return nil
 	}
 
-	// Use the EmitResolver to resolve the module specifier to a SourceFile
-	var sourceFile *ast.SourceFile
-	if tc.emitResolver != nil {
-		sourceFile = tc.emitResolver.GetExternalModuleFileFromDeclaration(importOrExport)
-	}
-
-	if sourceFile == nil {
-		// For .d.ts files, try to find the source file in the program's source files
-		// GetExternalModuleFileFromDeclaration may not return .d.ts files
-		sourceFile = tc.findSourceFileByModuleName(importOrExport)
-	}
-
+	sourceFile := tc.moduleFileOf(importOrExport)
 	if sourceFile == nil {
 		return nil
 	}
 
 	// Find the declaration in the resolved source file's locals
 	declaration := tc.findDeclarationInFile(sourceFile, declarationName)
+	if declaration == nil && declarationName == ast.InternalSymbolNameDefault {
+		declaration = tc.findDefaultExportDeclaration(sourceFile)
+	}
 
-	if declaration != nil && declaration.Kind != ast.KindImportSpecifier {
+	if declaration != nil && declaration.Kind != ast.KindImportSpecifier && declaration.Kind != ast.KindImportClause {
 		// If it's an export declaration, follow the chain
 		if declaration.Kind == ast.KindExportDeclaration {
 			return tc.followExport(declarationName, declaration, sourceFile)
@@ -1984,6 +2021,10 @@ func (tc *typeCompiler) resolveImportSpecifier(declarationName string, importOrE
 	if sourceFile.AsNode().LocalsContainerData() != nil {
 		for _, stmt := range sourceFile.Statements.Nodes {
 			if stmt.Kind != ast.KindExportDeclaration {
+				continue
+			}
+			// `export * from 'x'` never re-exports x's default export.
+			if declarationName == ast.InternalSymbolNameDefault && stmt.AsExportDeclaration().ExportClause == nil {
 				continue
 			}
 			found := tc.followExport(declarationName, stmt, sourceFile)
@@ -2070,6 +2111,34 @@ func (tc *typeCompiler) findSourceFileByModuleName(importOrExport *ast.Node) *as
 	return nil
 }
 
+// findDefaultExportDeclaration returns the declaration behind a file's default
+// export: the function/class of `export default function f() {}`, or, for
+// `export default f;`, the declaration of the local f.
+func (tc *typeCompiler) findDefaultExportDeclaration(sourceFile *ast.SourceFile) *ast.Node {
+	fileSymbol := sourceFile.AsNode().Symbol()
+	if fileSymbol == nil {
+		return nil
+	}
+	// Read-only access: this may be another file that is being emitted concurrently.
+	exports := fileSymbol.Exports()
+	if exports == nil {
+		return nil
+	}
+	sym, ok := exports.Lookup(ast.InternalSymbolNameDefault)
+	if !ok || sym == nil || len(sym.Declarations()) == 0 {
+		return nil
+	}
+	decl := sym.Declarations()[0]
+	if decl.Kind == ast.KindExportAssignment {
+		expr := decl.AsExportAssignment().Expression
+		if expr == nil || expr.Kind != ast.KindIdentifier {
+			return nil
+		}
+		return tc.findDeclarationInFile(sourceFile, expr.AsIdentifier().Text)
+	}
+	return decl
+}
+
 // findDeclarationInFile looks up a name in a source file's locals (binder symbol table).
 func (tc *typeCompiler) findDeclarationInFile(sourceFile *ast.SourceFile, declarationName string) *ast.Node {
 	if sourceFile == nil {
@@ -2111,13 +2180,9 @@ func (tc *typeCompiler) followExport(declarationName string, exportDecl *ast.Nod
 						}
 						// Read-only access: this may be another file that is being emitted concurrently.
 						if sym, ok := sourceFile.AsNode().Locals().Lookup(localName); ok && sym != nil && len(sym.Declarations()) > 0 {
-							found := sym.Declarations()[0]
-							if found.Kind != ast.KindImportSpecifier {
-								return found
-							}
-							// It's an import — resolve cross-file
-							impDecl := tc.findImportDeclaration(found)
-							return tc.resolveImportSpecifier(localName, impDecl)
+							// An import is resolved cross-file by the name it was
+							// exported under, not by its local (possibly aliased) name.
+							return tc.followImportToDeclaration(localName, sym.Declarations()[0])
 						}
 						return nil
 					}
@@ -2343,18 +2408,35 @@ func (tc *typeCompiler) resolveValueDeclaration(identifier *ast.Node) *ast.Node 
 }
 
 // followImportToDeclaration follows import specifiers/clauses to their source declaration.
+// name is the local name of the binding; an aliased or default import is looked
+// up in the target module by the name it is exported under (see importedName).
 func (tc *typeCompiler) followImportToDeclaration(name string, decl *ast.Node) *ast.Node {
 	switch decl.Kind {
 	case ast.KindImportSpecifier:
 		// ImportSpecifier → NamedImports → ImportClause → ImportDeclaration
-		return tc.resolveImportSpecifier(name, tc.findImportDeclaration(decl))
+		return tc.resolveImportSpecifier(importedName(decl, name), tc.findImportDeclaration(decl))
 	case ast.KindImportClause:
-		return tc.resolveImportSpecifier(name, tc.parent(decl))
+		return tc.resolveImportSpecifier(importedName(decl, name), tc.parent(decl))
 	case ast.KindImportDeclaration:
 		return tc.resolveImportSpecifier(name, decl)
 	default:
 		return decl
 	}
+}
+
+// importedName returns the name a binding is exported under by the module it is
+// imported from: `a` for `import { a as b }`, `default` for `import b from`.
+// Otherwise it returns localName.
+func importedName(decl *ast.Node, localName string) string {
+	switch decl.Kind {
+	case ast.KindImportSpecifier:
+		if propertyName := decl.AsImportSpecifier().PropertyName; propertyName != nil {
+			return getIdentifierName(propertyName)
+		}
+	case ast.KindImportClause:
+		return ast.InternalSymbolNameDefault
+	}
+	return localName
 }
 
 // resolveCallReceiveTypeInfo resolves a call/new expression's target to extract

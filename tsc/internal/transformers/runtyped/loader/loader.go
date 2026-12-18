@@ -169,10 +169,13 @@ func (l *Loader) compileAndEmit(source, path string) (string, error) {
 		fs.CaseSensitivity(),
 	)
 
-	program := compiler.NewProgram(compiler.ProgramOptions{
+	program, err := compiler.NewProgram(context.Background(), compiler.ProgramOptions{
 		Config: config,
 		Host:   host,
 	})
+	if err != nil {
+		return "", err
+	}
 
 	// Find the target source file
 	var targetFile *ast.SourceFile

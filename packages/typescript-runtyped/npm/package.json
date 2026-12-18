@@ -43,9 +43,9 @@
     },
     "runtyped": {
         "typescript": {
-            "version": "7.1",
-            "commit": "6161772c1370bdd4a82f808e6823bd755eb1870d",
-            "date": "2026-10-30T22:12:03Z"
+            "version": "7.1.2",
+            "commit": "715a8bf8d11b6ffac48be74167ea8caefa09e7a7",
+            "date": "2026-12-17T18:06:05Z"
         }
     },
     "sideEffects": false,
